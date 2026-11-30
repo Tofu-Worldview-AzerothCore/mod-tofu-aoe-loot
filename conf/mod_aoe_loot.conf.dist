@@ -62,3 +62,13 @@ AOELoot.Group = 1
 #
 
 AOELoot.MailEnable = 0
+
+#
+#    AOELoot.Bots
+#        Description: Let playerbots (random, class, and alt bots) AoE-loot.
+#                     When disabled, bots loot one corpse at a time.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+#
+
+AOELoot.Bots = 0

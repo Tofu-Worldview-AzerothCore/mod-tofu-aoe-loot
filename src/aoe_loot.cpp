@@ -31,6 +31,9 @@ namespace
 
     bool MailEnabled = false;
 
+    // Tofu: AOELoot.Bots. Off: playerbots loot one corpse at a time.
+    bool BotsEnabled = false;
+
     // Loot window opened by the module, kept on the player.
     struct AoeLootWindow : public DataMap::Base
     {
@@ -485,6 +488,84 @@ namespace
 
         return count;
     }
+
+    // Tofu: the player's own entry for regular row itemIndex in one of
+    // the loot's per-player lists (shared rows: GetPlayerFFAItems;
+    // one-copy rows with conditions:
+    // GetPlayerNonQuestNonFFAConditionalItems), or nullptr.
+    QuestItem* FindPlayerRegularEntry(
+        QuestItemMap const& playerMap,
+        Player const* player,
+        size_t itemIndex)
+    {
+        auto itr = playerMap.find(player->GetGUID());
+
+        if (itr == playerMap.end() || !itr->second)
+            return nullptr;
+
+        for (QuestItem& entry : *itr->second)
+        {
+            if (entry.index == itemIndex)
+                return &entry;
+        }
+
+        return nullptr;
+    }
+
+    // Tofu: shared (free-for-all) rows and one-copy rows with conditions
+    // are tracked per player by the core, so they cannot be moved to the
+    // clicked corpse. They are stored straight into the looter's bags.
+    bool IsPersonalRegularRow(LootItem const& item)
+    {
+        return !item.needs_quest &&
+            (item.freeforall || !item.conditions.empty()) &&
+            !item.follow_loot_rules &&
+            !item.is_blocked &&
+            !item.rollWinnerGUID;
+    }
+
+    // Tofu: store a loot row in the player's bags the way the core's
+    // Player::StoreLootItem does: random property, trade window for
+    // soulbound items, the loot achievements, and the OnPlayerLootItem
+    // hook. Returns false and changes nothing when it does not fit.
+    bool StoreLootDirectly(
+        Player* player,
+        LootItem const& item,
+        uint32 count,
+        ObjectGuid sourceGuid)
+    {
+        if (!count)
+            return false;
+
+        ItemPosCountVec dest;
+
+        if (player->CanStoreNewItem(
+                NULL_BAG, NULL_SLOT, dest, item.itemid, count) !=
+            EQUIP_ERR_OK)
+        {
+            return false;
+        }
+
+        AllowedLooterSet looters = item.GetAllowedLooters();
+        Item* newItem = player->StoreNewItem(
+            dest, item.itemid, true, item.randomPropertyId, looters);
+
+        if (!newItem)
+            return false;
+
+        player->SendNewItem(newItem, count, false, false, true);
+
+        player->UpdateAchievementCriteria(
+            ACHIEVEMENT_CRITERIA_TYPE_LOOT_ITEM, item.itemid, count);
+        player->UpdateAchievementCriteria(
+            ACHIEVEMENT_CRITERIA_TYPE_LOOT_TYPE, LOOT_CORPSE, count);
+        player->UpdateAchievementCriteria(
+            ACHIEVEMENT_CRITERIA_TYPE_LOOT_EPIC_ITEM, item.itemid, count);
+
+        sScriptMgr->OnPlayerLootItem(player, newItem, count, sourceGuid);
+
+        return true;
+    }
 }
 
 void AOELootPlayer::OnPlayerLogin(Player* player)
@@ -503,6 +584,7 @@ void AOELootPlayer::OnPlayerLogin(Player* player)
 void AOELootWorld::OnAfterConfigLoad(bool /*reload*/)
 {
     MailEnabled = sConfigMgr->GetOption<bool>("AOELoot.MailEnable", false);
+    BotsEnabled = sConfigMgr->GetOption<bool>("AOELoot.Bots", false);
 }
 
 bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& packet)
@@ -530,6 +612,12 @@ bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& p
 
     if (opcode == CMSG_AUTOSTORE_LOOT_ITEM)
         return HandleAutostoreLootItem(player, packet);
+
+    // Tofu: every playerbot session (random, class, and alt bots) is
+    // created without a network socket, so it is headless. Bots loot
+    // one corpse at a time unless AOELoot.Bots = 1.
+    if (session->IsHeadless() && !BotsEnabled)
+        return true;
 
     // A new loot window replaces the tracked one
     ForgetAoeLootWindow(player);
@@ -621,8 +709,17 @@ bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& p
         LootItem item;
     };
 
+    // Tofu: a shared or conditional regular row stored straight into
+    // the player's bags (see IsPersonalRegularRow).
+    struct PersonalLootCandidate
+    {
+        Creature* sourceCreature;
+        size_t sourceIndex;
+    };
+
     std::vector<Creature*> processedCreatures;
     std::vector<RegularLootCandidate> regularCandidates;
+    std::vector<PersonalLootCandidate> personalCandidates;
     std::vector<QuestLootCandidate> questCandidates;
 
     for (Creature* creature : nearbyCorpses)
@@ -676,6 +773,43 @@ bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& p
                 { creature, i, item });
         }
 
+        // Tofu: collect shared and conditional regular rows the player
+        // has an unlooted copy of. A one-copy conditional row also
+        // follows the group loot rules, so a row due for a roll or
+        // reserved for another looter stays on its corpse; the core
+        // never rolls shared rows.
+        for (size_t i = 0; i < loot->items.size(); ++i)
+        {
+            LootItem const& item = loot->items[i];
+
+            if (!IsPersonalRegularRow(item))
+                continue;
+
+            if (!item.freeforall &&
+                (item.is_looted ||
+                 IsReservedByGroupLootRules(player, *loot, item)))
+            {
+                continue;
+            }
+
+            if (!item.AllowedForPlayer(
+                    player, loot->sourceWorldObjectGUID))
+            {
+                continue;
+            }
+
+            QuestItem const* ownEntry = FindPlayerRegularEntry(
+                item.freeforall ?
+                    loot->GetPlayerFFAItems() :
+                    loot->GetPlayerNonQuestNonFFAConditionalItems(),
+                player, i);
+
+            if (!ownEntry || ownEntry->is_looted)
+                continue;
+
+            personalCandidates.push_back({ creature, i });
+        }
+
         // Collect safe quest items needed by the player.
         for (size_t i = 0; i < loot->quest_items.size(); ++i)
         {
@@ -684,13 +818,15 @@ bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& p
             if (!player->HasQuestForItem(questItem.itemid))
                 continue;
 
-            // Quest items with loot rules, conditions, or a roll remain
-            // on their source corpse so we don't damage ownership
-            // information. Tofu: shared (free-for-all) quest items are
-            // taken, but only the player's own copy (see below).
+            // Quest items with loot rules or a roll remain on their
+            // source corpse so we don't damage ownership information.
+            // Tofu: shared (free-for-all) quest items are taken, but
+            // only the player's own copy (see below). Quest items with
+            // conditions are taken too: AllowedForPlayer below checks
+            // the conditions for this player, and the item goes
+            // straight into this player's bags.
             if (questItem.is_blocked ||
                 questItem.follow_loot_rules ||
-                !questItem.conditions.empty() ||
                 questItem.rollWinnerGUID)
             {
                 continue;
@@ -929,10 +1065,12 @@ bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& p
             candidate.item.count,
             sourceItem.count);
 
-        if (amountToAdd == 0 ||
-            !player->AddItem(
-                sourceItem.itemid,
-                amountToAdd))
+        // Tofu: stored like a normal loot click (achievements, hooks).
+        if (!StoreLootDirectly(
+                player,
+                sourceItem,
+                amountToAdd,
+                candidate.sourceCreature->GetGUID()))
         {
             continue;
         }
@@ -968,6 +1106,59 @@ bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& p
             sourceItem.count = static_cast<uint8>(
                 sourceItem.count - amountToAdd);
         }
+    }
+
+    // Tofu: store shared and conditional regular rows straight into the
+    // player's bags. Bookkeeping as in Player::StoreLootItem: the
+    // player's own entry is marked looted; a one-copy row is also
+    // marked looted for everyone and removed from open loot windows.
+    for (PersonalLootCandidate const& candidate :
+         personalCandidates)
+    {
+        Loot* sourceLoot =
+            &candidate.sourceCreature->loot;
+
+        if (candidate.sourceIndex >=
+            sourceLoot->items.size())
+        {
+            continue;
+        }
+
+        LootItem& sourceItem =
+            sourceLoot->items[candidate.sourceIndex];
+
+        if (!sourceItem.freeforall && sourceItem.is_looted)
+            continue;
+
+        QuestItem* ownEntry = FindPlayerRegularEntry(
+            sourceItem.freeforall ?
+                sourceLoot->GetPlayerFFAItems() :
+                sourceLoot->GetPlayerNonQuestNonFFAConditionalItems(),
+            player, candidate.sourceIndex);
+
+        if (!ownEntry || ownEntry->is_looted)
+            continue;
+
+        if (!StoreLootDirectly(
+                player,
+                sourceItem,
+                sourceItem.count,
+                candidate.sourceCreature->GetGUID()))
+        {
+            continue;
+        }
+
+        ownEntry->is_looted = true;
+
+        if (!sourceItem.freeforall)
+        {
+            sourceItem.is_looted = true;
+            sourceLoot->NotifyItemRemoved(
+                static_cast<uint8>(candidate.sourceIndex));
+        }
+
+        if (sourceLoot->unlootedCount > 0)
+            --sourceLoot->unlootedCount;
     }
 
     // Apply all successfully collected gold to the selected corpse.
