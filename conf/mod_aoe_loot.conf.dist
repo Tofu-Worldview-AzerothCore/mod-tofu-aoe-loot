@@ -72,3 +72,12 @@ AOELoot.MailEnable = 0
 #
 
 AOELoot.Bots = 0
+
+#
+#    AOELoot.CleanCorpses
+#        Description: Corpses sparkle for a player only while they hold something that player can take, and quest items a player no longer needs leave his loot. Works for every player, with area loot on or off.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+#
+
+AOELoot.CleanCorpses = 0
