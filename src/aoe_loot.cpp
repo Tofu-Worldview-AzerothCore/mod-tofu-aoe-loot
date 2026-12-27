@@ -1054,7 +1054,6 @@ bool AOELootServer::CanPacketReceive(WorldSession* session, WorldPacket const& p
         if (!sourceItem.freeforall && sourceItem.is_looted)
             continue;
 
-        // Tofu: the player's own entry for this row.
         QuestItem* ownEntry = FindPlayerQuestEntry(
             *sourceLoot, player, candidate.sourceIndex);
 
