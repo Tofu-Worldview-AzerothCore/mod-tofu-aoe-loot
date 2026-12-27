@@ -11,6 +11,6 @@ Fork of [mod-aoe-loot](https://github.com/azerothcore/mod-aoe-loot) by the Azero
 
 ## Install
 
-Clone into `modules/` of your AzerothCore source, re-run CMake, and rebuild. Copy `conf/mod_aoe_loot.conf.dist` to `mod_aoe_loot.conf`.
+Clone into your AzerothCore source: `git clone https://github.com/Tofu-Worldview-AzerothCore/mod-tofu-aoe-loot modules/mod-aoe-loot`, re-run CMake, and rebuild. Copy `conf/mod_aoe_loot.conf.dist` to `mod_aoe_loot.conf`.
 
 License: AGPL-3.0. Maintained for [Tofu Worldview](https://github.com/Tofu-Worldview-AzerothCore).
